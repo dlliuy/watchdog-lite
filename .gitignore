@@ -1,0 +1,35 @@
+# 敏感配置文件（如果有人改了配置文件）
+config.local.json
+*.local.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.env
+
+# Node
+node_modules/
+npm-debug.log*
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 数据库文件（用户自己生成）
+*.db
+*.db-journal
+*.db-wal
+
+# 日志
+*.log
+
+# 临时文件
+*.tmp
+*.bak
+.DS_Store

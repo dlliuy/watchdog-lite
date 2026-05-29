@@ -1,0 +1,64 @@
+{
+  "version": "1.0.0",
+  "data_dir": "~/.watchdog-lite",
+  "db_path": "~/.watchdog-lite/memory.db",
+  "llm": {
+    "provider": "openai_compatible",
+    "api_url": "${WATCHDOG_LLM_API_URL:https://api.openai.com/v1/chat/completions}",
+    "api_key": "${WATCHDOG_LLM_API_KEY}",
+    "model": "gpt-4o-mini",
+    "temperature": 0.3,
+    "max_tokens": 300,
+    "timeout": 10,
+    "retry": 3,
+    "retry_delay": 2
+  },
+  "hooks": {
+    "before_prompt_build": {
+      "enabled": true,
+      "max_observations": 20,
+      "max_tokens": 2000,
+      "days_lookback": 7,
+      "types_include": [
+        "bugfix",
+        "insight",
+        "decision",
+        "discovery"
+      ],
+      "types_exclude": [],
+      "project_filter": null,
+      "format": "markdown_grouped"
+    },
+    "tool_result_persist": {
+      "enabled": true,
+      "tools_include": [
+        "read",
+        "write",
+        "edit",
+        "exec"
+      ],
+      "tools_exclude": [
+        "ListFiles",
+        "Glob"
+      ],
+      "min_output_length": 100,
+      "max_output_length": 10000,
+      "skip_patterns": [
+        "ENOENT",
+        "permission denied",
+        "no such file",
+        "command not found"
+      ],
+      "debounce_seconds": 2
+    }
+  },
+  "compression": {
+    "prompt_template": "compress_default",
+    "custom_prompts": {}
+  },
+  "retention": {
+    "max_observations": 10000,
+    "days_retention": 90,
+    "auto_cleanup": true
+  }
+}
