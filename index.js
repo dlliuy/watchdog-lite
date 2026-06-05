@@ -249,29 +249,30 @@ export default function watchdogLitePlugin(api) {
 
   // ── llm_input: 捕获用户输入原文 ─────────────────────
 
-  // 噪音消息模式 (钉钉/企业微信元数据等)
-  const INPUT_NOISE_PATTERNS = [
-    /^Conversation info \(untrusted metadata\):/,
-    /^Conversation info \(trusted metadata\):/,
-    /^## Conversation Info\n/,  // 钉钉会话摘要头部
-    /^chat_id:/,
-    /^sender_id:/,
+  // 噪音前缀 (钉钉/企业微信等平台注入的元数据头)
+  const INPUT_NOISE_PREFIXES = [
+    /^Conversation info \(untrusted metadata\):\s*json\s*\{[\s\S]*?\}\s*/,
+    /^Conversation info \(trusted metadata\):\s*json\s*\{[\s\S]*?\}\s*/,
+    /^## Conversation Info\n[\s\S]*?(?=\n[^#\n]|\n##|\n```|$)/,
+    /^Conversation info \(untrusted metadata\):\s*\{[\s\S]*?\}\s*/,
+    /^Conversation info \(trusted metadata\):\s*\{[\s\S]*?\}\s*/,
   ];
 
-  function isNoiseInput(prompt) {
-    if (!prompt || typeof prompt !== "string") return true;
-    if (prompt.length < 10) return true;
-    for (const re of INPUT_NOISE_PATTERNS) {
-      if (re.test(prompt)) return true;
+  function cleanNoisePrefix(prompt) {
+    if (!prompt || typeof prompt !== "string") return "";
+    let cleaned = prompt;
+    for (const re of INPUT_NOISE_PREFIXES) {
+      cleaned = cleaned.replace(re, "").trim();
     }
-    return false;
+    return cleaned;
   }
 
   api.on("llm_input", (_event, ctx) => {
     if (!workerReady) return;
 
-    const prompt = _event.prompt;
-    if (isNoiseInput(prompt)) return;
+    const rawPrompt = _event.prompt;
+    const prompt = cleanNoisePrefix(rawPrompt);
+    if (prompt.length < 10) return;
 
     const sessionId = ctx.sessionKey || "";
     const hash = simpleHash(prompt);
