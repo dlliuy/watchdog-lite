@@ -74,6 +74,44 @@ def should_capture(tool_name, output_str, config):
     return False
 
 
+# 平台元数据前缀模式 (钉钉/企微/微信等)
+_PLATFORM_META_PATTERNS = [
+    # "Conversation info (untrusted metadata): json {...}"
+    re.compile(r'^Conversation info \(untrusted metadata\):\s*json\s*\{[^{}]*\}\s*', re.DOTALL),
+    re.compile(r'^Conversation info \(trusted metadata\):\s*json\s*\{[^{}]*\}\s*', re.DOTALL),
+    # "Conversation info (untrusted metadata): {...}"
+    re.compile(r'^Conversation info \(untrusted metadata\):\s*\{[^{}]*\}\s*', re.DOTALL),
+    re.compile(r'^Conversation info \(trusted metadata\):\s*\{[^{}]*\}\s*', re.DOTALL),
+    # "## Conversation Info\n..."
+    re.compile(r'^## Conversation Info\n(?:.*\n)*?(?=\n```|\n[^#\n]|\n##|\Z)', re.DOTALL),
+]
+
+# 纯噪音消息 (剥离后无意义内容)
+_PURE_NOISE_PATTERNS = [
+    re.compile(r'^\[OpenClaw heartbeat poll\]\s*$'),
+    re.compile(r'^chat_id:\s*\S+\s*$'),
+    re.compile(r'^sender_id:\s*\S+\s*$'),
+]
+
+
+def _strip_platform_metadata(text):
+    """剥离钉钉/企微/微信等平台注入的会话元数据前缀.
+
+    返回剥离后的真实消息文本。如果消息是纯噪音(如心跳), 返回空字符串.
+    """
+    if not isinstance(text, str):
+        return text
+
+    for pat in _PURE_NOISE_PATTERNS:
+        if pat.match(text):
+            return ""
+
+    for pat in _PLATFORM_META_PATTERNS:
+        text = pat.sub('', text).strip()
+
+    return text
+
+
 # ── 初始化 ──────────────────────────────────────────────
 
 def build_config(plugin_config=None):
@@ -212,7 +250,14 @@ def observations_capture():
         if not content or (isinstance(content, str) and len(content.strip()) < 5):
             return jsonify({"captured": False, "reason": "content too short"})
 
-        # content_hash 用于去重
+        # 剥离钉钉/企微/微信等平台注入的元数据前缀
+        if isinstance(content, str):
+            cleaned = _strip_platform_metadata(content)
+            if len(cleaned.strip()) < 5:
+                return jsonify({"captured": False, "reason": "pure platform metadata"})
+            content = cleaned
+
+        # content_hash 用于去重 (基于清洗后的内容)
         content_hash = data.get("content_hash") or ""
         if not content_hash and isinstance(content, str):
             import hashlib
