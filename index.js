@@ -249,11 +249,29 @@ export default function watchdogLitePlugin(api) {
 
   // ── llm_input: 捕获用户输入原文 ─────────────────────
 
+  // 噪音消息模式 (钉钉/企业微信元数据等)
+  const INPUT_NOISE_PATTERNS = [
+    /^Conversation info \(untrusted metadata\):/,
+    /^Conversation info \(trusted metadata\):/,
+    /^## Conversation Info\n/,  // 钉钉会话摘要头部
+    /^chat_id:/,
+    /^sender_id:/,
+  ];
+
+  function isNoiseInput(prompt) {
+    if (!prompt || typeof prompt !== "string") return true;
+    if (prompt.length < 10) return true;
+    for (const re of INPUT_NOISE_PATTERNS) {
+      if (re.test(prompt)) return true;
+    }
+    return false;
+  }
+
   api.on("llm_input", (_event, ctx) => {
     if (!workerReady) return;
 
     const prompt = _event.prompt;
-    if (!prompt || typeof prompt !== "string" || prompt.length < 10) return;
+    if (isNoiseInput(prompt)) return;
 
     const sessionId = ctx.sessionKey || "";
     const hash = simpleHash(prompt);
