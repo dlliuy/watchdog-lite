@@ -74,16 +74,12 @@ def should_capture(tool_name, output_str, config):
     return False
 
 
-# 平台元数据前缀模式 (钉钉/企微/微信等)
-_PLATFORM_META_PATTERNS = [
-    # "Conversation info (untrusted metadata): json {...}"
-    re.compile(r'^Conversation info \(untrusted metadata\):\s*json\s*\{[^{}]*\}\s*', re.DOTALL),
-    re.compile(r'^Conversation info \(trusted metadata\):\s*json\s*\{[^{}]*\}\s*', re.DOTALL),
-    # "Conversation info (untrusted metadata): {...}"
-    re.compile(r'^Conversation info \(untrusted metadata\):\s*\{[^{}]*\}\s*', re.DOTALL),
-    re.compile(r'^Conversation info \(trusted metadata\):\s*\{[^{}]*\}\s*', re.DOTALL),
-    # "## Conversation Info\n..."
-    re.compile(r'^## Conversation Info\n(?:.*\n)*?(?=\n```|\n[^#\n]|\n##|\Z)', re.DOTALL),
+# 平台元数据前缀 (钉钉/企微/微信等)
+_CONVERSATION_INFO_HEADERS = [
+    "Conversation info (untrusted metadata):",
+    "Conversation info (trusted metadata):",
+    "Conversation Info (untrusted metadata):",
+    "Conversation Info (trusted metadata):",
 ]
 
 # 纯噪音消息 (剥离后无意义内容)
@@ -97,7 +93,8 @@ _PURE_NOISE_PATTERNS = [
 def _strip_platform_metadata(text):
     """剥离钉钉/企微/微信等平台注入的会话元数据前缀.
 
-    返回剥离后的真实消息文本。如果消息是纯噪音(如心跳), 返回空字符串.
+    使用括号计数查找 JSON 对象边界，比 regex 更可靠。
+    返回剥离后的真实消息文本。纯噪音返回空字符串.
     """
     if not isinstance(text, str):
         return text
@@ -106,10 +103,37 @@ def _strip_platform_metadata(text):
         if pat.match(text):
             return ""
 
-    for pat in _PLATFORM_META_PATTERNS:
-        text = pat.sub('', text).strip()
+    for header in _CONVERSATION_INFO_HEADERS:
+        idx = text.find(header)
+        if idx != 0:
+            continue
 
-    return text
+        # 找到 header 之后第一个 {
+        rest = text[len(header):]
+        brace_start = rest.find('{')
+        if brace_start < 0:
+            continue
+
+        # 括号计数找匹配的 }
+        depth = 0
+        brace_end = -1
+        for i, ch in enumerate(rest[brace_start:], brace_start):
+            if ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth == 0:
+                    brace_end = i
+                    break
+
+        if brace_end < 0:
+            continue
+
+        # 剥离 header + JSON → 保留后面内容
+        text = text[0:idx] + rest[brace_end + 1:]
+        break
+
+    return text.strip()
 
 
 # ── 初始化 ──────────────────────────────────────────────
@@ -254,7 +278,12 @@ def observations_capture():
         if isinstance(content, str):
             cleaned = _strip_platform_metadata(content)
             if len(cleaned.strip()) < 5:
+                app.logger.info("Skipped platform metadata noise: len=%d header=%s...",
+                               len(content), content[:60])
                 return jsonify({"captured": False, "reason": "pure platform metadata"})
+            if cleaned != content:
+                app.logger.info("Stripped platform metadata: %d→%d chars",
+                               len(content), len(cleaned))
             content = cleaned
 
         # content_hash 用于去重 (基于清洗后的内容)
