@@ -74,12 +74,15 @@ def should_capture(tool_name, output_str, config):
     return False
 
 
-# 平台元数据前缀 (钉钉/企微/微信等)
-_CONVERSATION_INFO_HEADERS = [
+# 平台元数据头部前缀 (钉钉/企微/微信等)
+# 支持格式: "Header:\n```json\n{...}\n```" 或 "Header: json {...}"
+_PLATFORM_META_HEADERS = [
     "Conversation info (untrusted metadata):",
     "Conversation info (trusted metadata):",
     "Conversation Info (untrusted metadata):",
     "Conversation Info (trusted metadata):",
+    "Sender (untrusted metadata):",
+    "Sender (trusted metadata):",
 ]
 
 # 纯噪音消息 (剥离后无意义内容)
@@ -93,7 +96,10 @@ _PURE_NOISE_PATTERNS = [
 def _strip_platform_metadata(text):
     """剥离钉钉/企微/微信等平台注入的会话元数据前缀.
 
-    使用括号计数查找 JSON 对象边界，比 regex 更可靠。
+    处理两种格式:
+    1. 行内 JSON: "Header: json {...}\\n\\n实际消息"
+    2. 代码块 JSON: "Header:\\n```json\\n{...}\\n```\\n\\n实际消息"
+
     返回剥离后的真实消息文本。纯噪音返回空字符串.
     """
     if not isinstance(text, str):
@@ -103,18 +109,35 @@ def _strip_platform_metadata(text):
         if pat.match(text):
             return ""
 
-    for header in _CONVERSATION_INFO_HEADERS:
+    for header in _PLATFORM_META_HEADERS:
         idx = text.find(header)
         if idx != 0:
             continue
 
-        # 找到 header 之后第一个 {
-        rest = text[len(header):]
+        # 跳过 header 和空白
+        pos = len(header)
+        while pos < len(text) and text[pos] in (' ', '\t', '\n', '\r'):
+            pos += 1
+
+        rest = text[pos:]
+
+        # 跳过可能的代码块起始符 ```json 或 ```
+        code_fence = False
+        if rest.startswith('```'):
+            code_fence = True
+            fence_end = rest.find('\n')
+            if fence_end >= 0:
+                rest = rest[fence_end + 1:]
+            else:
+                rest = rest[3:]
+
+        # 括号计数找 JSON 对象
         brace_start = rest.find('{')
         if brace_start < 0:
-            continue
+            # 没有 JSON 对象 — 剥离整个 header 行
+            text = rest.strip()
+            break
 
-        # 括号计数找匹配的 }
         depth = 0
         brace_end = -1
         for i, ch in enumerate(rest[brace_start:], brace_start):
@@ -127,13 +150,25 @@ def _strip_platform_metadata(text):
                     break
 
         if brace_end < 0:
-            continue
+            text = rest.strip()
+            break
 
-        # 剥离 header + JSON → 保留后面内容
-        text = text[0:idx] + rest[brace_end + 1:]
+        # 跳过 JSON 和后续的代码块结束符 ```
+        tail = rest[brace_end + 1:]
+        if code_fence:
+            fence_idx = tail.find('```')
+            if fence_idx >= 0:
+                tail = tail[fence_idx + 3:]
+
+        text = text[0:idx] + tail
         break
+    else:
+        # 没有匹配到任何 header，但可能有残留的 ``` 前缀
+        if text.startswith('```'):
+            text = text.lstrip('`').strip()
 
-    return text.strip()
+    # 清理残留的空白行和代码块标记
+    return text.strip().lstrip('`').strip()
 
 
 # ── 初始化 ──────────────────────────────────────────────
