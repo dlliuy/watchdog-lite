@@ -1,3 +1,8 @@
+---
+name: watchdog
+description: 轻量级跨会话记忆 — 实时捕获原文 + LLM 离线分析
+---
+
 # Watchdog-Lite
 
 轻量级跨会话记忆系统。两阶段架构: 实时捕获原文 + Session 结束后 LLM 离线分析。
