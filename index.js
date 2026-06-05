@@ -395,6 +395,11 @@ export default function watchdogLitePlugin(api) {
       }, logger);
       if (resp?.context) {
         logger.info("[watchdog-lite] Context injected successfully");
+        // 自动触发 Phase 2: agent_end hook 可能因注册时序竞争被漏掉
+        // (OpenClaw Issue #5513)，这里作为兜底自动检查未分析 session
+        workerPostBg(host, port, "/sessions/auto-analyze", {
+          plugin_config: pluginConfigSnapshot(),
+        }, logger);
         return { appendSystemContext: resp.context };
       }
     } catch (err) {

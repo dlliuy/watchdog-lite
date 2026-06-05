@@ -388,6 +388,82 @@ def sessions_list():
         conn.close()
 
 
+@app.route("/sessions/auto-analyze", methods=["POST"])
+def sessions_auto_analyze():
+    """自动分析: 找最近一个未分析的 session 并触发 Phase 2 分析.
+
+    作为 agent_end hook 注册时序竞争 (OpenClaw Issue #5513) 的兜底方案.
+    """
+    data = request.get_json(silent=True) or {}
+    cfg = build_config(data.get("plugin_config"))
+    analysis_cfg = cfg.get("analysis", {})
+    if not analysis_cfg.get("enabled", True):
+        return jsonify({"analyzed": False, "reason": "analysis disabled"})
+
+    db = get_db()
+    conn = db._connect()
+    conn.row_factory = sqlite3.Row
+    try:
+        # 找到有 raw observation 但没有分析结果的最近 session
+        row = conn.execute("""
+            SELECT o.session_id
+            FROM observations o
+            WHERE o.session_id != ''
+              AND o.type IN ('turn_user', 'turn_assistant', 'tool_exec', 'session_summary')
+              AND o.session_id NOT IN (
+                  SELECT DISTINCT a.session_id FROM observations a
+                  WHERE a.type IN ('discovery','insight','bugfix','feature','change','decision','correction')
+              )
+            GROUP BY o.session_id
+            ORDER BY MAX(o.created_at_epoch) DESC
+            LIMIT 1
+        """).fetchone()
+    finally:
+        conn.close()
+
+    if not row:
+        return jsonify({"analyzed": False, "reason": "no unanalyzed sessions"})
+
+    session_id = row["session_id"]
+
+    # 复用 analyze 逻辑: 取 observation → 拼 context → 调 LLM → 写入
+    raw_obs = db.get_by_session(session_id)
+    if not raw_obs:
+        return jsonify({"analyzed": False, "reason": "no observations"})
+
+    context_text = _build_analysis_context(raw_obs)
+    if len(context_text) < 50:
+        return jsonify({"analyzed": False, "reason": "context too short"})
+
+    try:
+        insights = _analyze_with_llm(context_text, cfg)
+    except Exception as e:
+        app.logger.error("Auto-analyze LLM failed: %s", e)
+        return jsonify({"analyzed": False, "reason": str(e)})
+
+    if not insights:
+        return jsonify({"analyzed": False, "reason": "no insights generated"})
+
+    count = 0
+    for ins in insights:
+        if ins.get("type") == "skip":
+            continue
+        db.add_observation(
+            session_id=session_id,
+            type_=ins.get("type", "discovery"),
+            title=ins.get("title", ""),
+            summary=ins.get("summary", ""),
+            content=json.dumps(ins, ensure_ascii=False),
+            tokens_original=_count_tokens(context_text),
+            tokens_compressed=_count_tokens(ins.get("summary", "")),
+        )
+        count += 1
+
+    app.logger.info("Auto-analyze session %s: %d insights from %d raw obs",
+                    session_id[-8:] if session_id else "?", count, len(raw_obs))
+    return jsonify({"analyzed": True, "session_id": session_id, "insights_count": count})
+
+
 ANALYSIS_SYSTEM_PROMPT = """你是一个会话分析助手。你会收到一个完整的 AI 编程会话记录，包括用户输入、助手回复和工具调用。
 
 请分析这个会话，提取有价值的观察。每条观察应包含：
