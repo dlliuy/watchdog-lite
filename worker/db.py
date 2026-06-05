@@ -80,6 +80,9 @@ CREATE TABLE IF NOT EXISTS observations (
     title TEXT,
     summary TEXT,
     details TEXT,
+    content TEXT DEFAULT '',
+    metadata_json TEXT DEFAULT '{}',
+    content_hash TEXT DEFAULT '',
     tool_name TEXT,
     files_read TEXT,
     files_modified TEXT,
@@ -93,32 +96,33 @@ CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts USING fts5(
     title,
     summary,
     details,
-    content='observations',
+    content,
     content_rowid='id',
     tokenize='unicode61'
 );
 
 CREATE TRIGGER IF NOT EXISTS observations_ai AFTER INSERT ON observations BEGIN
-    INSERT INTO observations_fts(rowid, title, summary, details)
-    VALUES (new.id, new.title, new.summary, new.details);
+    INSERT INTO observations_fts(rowid, title, summary, details, content)
+    VALUES (new.id, new.title, new.summary, new.details, new.content);
 END;
 
 CREATE TRIGGER IF NOT EXISTS observations_ad AFTER DELETE ON observations BEGIN
-    INSERT INTO observations_fts(observations_fts, rowid, title, summary, details)
-    VALUES ('delete', old.id, old.title, old.summary, old.details);
+    INSERT INTO observations_fts(observations_fts, rowid, title, summary, details, content)
+    VALUES ('delete', old.id, old.title, old.summary, old.details, old.content);
 END;
 
 CREATE TRIGGER IF NOT EXISTS observations_au AFTER UPDATE ON observations BEGIN
-    INSERT INTO observations_fts(observations_fts, rowid, title, summary, details)
-    VALUES ('delete', old.id, old.title, old.summary, old.details);
-    INSERT INTO observations_fts(rowid, title, summary, details)
-    VALUES (new.id, new.title, new.summary, new.details);
+    INSERT INTO observations_fts(observations_fts, rowid, title, summary, details, content)
+    VALUES ('delete', old.id, old.title, old.summary, old.details, old.content);
+    INSERT INTO observations_fts(rowid, title, summary, details, content)
+    VALUES (new.id, new.title, new.summary, new.details, new.content);
 END;
 
 CREATE INDEX IF NOT EXISTS idx_observations_created
     ON observations(created_at_epoch DESC);
 CREATE INDEX IF NOT EXISTS idx_observations_type ON observations(type);
 CREATE INDEX IF NOT EXISTS idx_observations_session ON observations(session_id);
+CREATE INDEX IF NOT EXISTS idx_observations_hash ON observations(session_id, content_hash);
 """
 
 
@@ -140,31 +144,51 @@ class MemoryDB:
         conn = self._connect()
         conn.executescript(SCHEMA)
         conn.commit()
+        # 迁移: 为旧表添加可能缺失的新列
+        self._migrate_columns(conn)
         conn.close()
         logger.info("Database initialized: %s", self.db_path)
+
+    def _migrate_columns(self, conn):
+        """为 v3 → v4 迁移添加新列 (SQLite 不支持 ALTER TABLE 多列)."""
+        cursor = conn.execute("PRAGMA table_info(observations)")
+        columns = [row[1] for row in cursor.fetchall()]
+        for col_name, col_def in [
+            ("content", "TEXT DEFAULT ''"),
+            ("metadata_json", "TEXT DEFAULT '{}'"),
+            ("content_hash", "TEXT DEFAULT ''"),
+        ]:
+            if col_name not in columns:
+                conn.execute(f"ALTER TABLE observations ADD COLUMN {col_name} {col_def}")
+                logger.info("Added column: %s", col_name)
+        # 重建 FTS 以包含 content 列 (如果 FTS 表结构是旧的)
+        conn.commit()
 
     # ── 写入 ──────────────────────────────────────────────
 
     def add_observation(self, *, session_id=None, project=None, type_=None,
-                        title="", summary="", details=None, tool_name=None,
-                        files_read=None, files_modified=None,
+                        title="", summary="", details=None,
+                        content="", metadata_json="{}", content_hash="",
+                        tool_name=None, files_read=None, files_modified=None,
                         tokens_original=0, tokens_compressed=0):
         now = datetime.now()
 
         conn = self._connect()
         try:
-            # 修复: 删除冗余的手动 FTS 更新，让触发器自动维护
-            # 这样避免了 INSERT 和 UPDATE 间的竞态条件
             cursor = conn.execute("""
                 INSERT INTO observations
                     (session_id, project, type, title, summary, details,
+                     content, metadata_json, content_hash,
                      tool_name, files_read, files_modified,
                      tokens_original, tokens_compressed,
                      created_at, created_at_epoch)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 session_id, project, type_,
                 title, summary, details,
+                content or "",
+                metadata_json if isinstance(metadata_json, str) else json.dumps(metadata_json, ensure_ascii=False),
+                content_hash or "",
                 tool_name,
                 json.dumps(files_read or [], ensure_ascii=False),
                 json.dumps(files_modified or [], ensure_ascii=False),
@@ -179,7 +203,7 @@ class MemoryDB:
 
     # ── 查询 ──────────────────────────────────────────────
 
-    def get_recent(self, limit=20, types=None, project=None,
+    def get_recent(self, limit=20, types=None, types_exclude=None, project=None,
                    days_lookback=7):
         conn = self._connect()
         conn.row_factory = sqlite3.Row
@@ -190,6 +214,11 @@ class MemoryDB:
             placeholders = ",".join("?" * len(types))
             sql_ += f" AND type IN ({placeholders})"
             params.extend(types)
+
+        if types_exclude:
+            placeholders = ",".join("?" * len(types_exclude))
+            sql_ += f" AND type NOT IN ({placeholders})"
+            params.extend(types_exclude)
 
         if project:
             sql_ += " AND project = ?"
@@ -206,6 +235,40 @@ class MemoryDB:
         try:
             rows = conn.execute(sql_, params).fetchall()
             return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def get_by_session(self, session_id):
+        """取一个 session 的全部 observation (用于 LLM 分析)."""
+        conn = self._connect()
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute(
+                "SELECT * FROM observations WHERE session_id = ? ORDER BY id",
+                (session_id,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def dedup_session(self, session_id):
+        """删除同一 session 内 content 重复的记录 (保留最早的一条)."""
+        conn = self._connect()
+        try:
+            cursor = conn.execute("""
+                DELETE FROM observations
+                WHERE id NOT IN (
+                    SELECT MIN(id) FROM observations
+                    WHERE session_id = ? AND content != ''
+                    GROUP BY content
+                )
+                AND session_id = ? AND content != ''
+            """, (session_id, session_id))
+            removed = cursor.rowcount
+            conn.commit()
+            logger.info("Dedup session %s: removed %d duplicates",
+                        session_id[-8:] if session_id else "?", removed)
+            return removed
         finally:
             conn.close()
 
@@ -301,7 +364,7 @@ def load_config(plugin_config=None):
     """加载配置，优先级: 环境变量 > plugin_config(configSchema) > config.json > 默认值."""
     config_path = Path("~/.watchdog-lite/config.json").expanduser()
     config = {
-        "version": "1.0.0",
+        "version": "2.0.0",
         "data_dir": "~/.watchdog-lite",
         "db_path": "~/.watchdog-lite/memory.db",
         "llm": {
@@ -310,8 +373,13 @@ def load_config(plugin_config=None):
             "api_key": "",
             "model": "gpt-4o-mini",
             "temperature": 0.3,
-            "max_tokens": 300,
-            "timeout": 10,
+            "max_tokens": 1000,
+            "timeout": 30,
+        },
+        "analysis": {
+            "enabled": True,
+            "max_context_chars": 12000,
+            "retry_attempts": 2,
         },
         "hooks": {
             "before_prompt_build": {
@@ -319,24 +387,26 @@ def load_config(plugin_config=None):
                 "max_observations": 20,
                 "max_tokens": 2000,
                 "days_lookback": 7,
-                "types_include": ["bugfix", "insight", "decision", "discovery"],
-                "types_exclude": [],
-                "project_filter": None,
             },
             "tool_result_persist": {
                 "enabled": True,
-                "tools_include": ["read", "write", "edit", "exec"],
-                "tools_exclude": ["ListFiles", "Glob"],
                 "min_output_length": 100,
-                "skip_patterns": ["ENOENT", "permission denied", "no such file"],
+                "always_include": [
+                    "write", "edit",
+                    "bash:git?commit*", "bash:git?push*",
+                    "bash:npm?install*", "bash:pip?install*",
+                ],
+                "always_exclude": [
+                    "bash:ls", "bash:cat", "bash:echo", "bash:pwd",
+                    "bash:cd", "bash:date", "bash:which", "bash:whoami",
+                ],
+                "keyword_patterns": "error|exception|fail|traceback|panic|denied|permission denied",
+                "max_output_snapshot": 10000,
+                "max_input_snapshot": 500,
             },
         },
-        "compression": {
-            "prompt_template": "compress_default",
-            "custom_prompts": {},
-        },
         "retention": {
-            "max_observations": 10000,
+            "max_observations": 50000,
             "days_retention": 90,
             "auto_cleanup": True,
         },

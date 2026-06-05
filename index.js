@@ -1,15 +1,13 @@
 /**
- * Watchdog-Lite OpenClaw Plugin (v3.3 — 修复安全性和并发问题)
+ * Watchdog-Lite OpenClaw Plugin (v4.0)
  *
- * 薄层 JS 入口：
- *   - start: spawn Python Worker → 轮询 /health 等就绪
- *   - stop:  kill Worker
- *   - before_prompt_build: 确保 Worker 就绪后注入上下文
- *   - tool_result_persist: POST /observations/capture (fire & forget)
- *   - /watchdog 命令: 转发到 Worker REST API
+ * 两阶段架构:
+ *   Phase 1 (实时): llm_input/llm_output/tool_result_persist → 原文直存 SQLite
+ *   Phase 2 (离线): agent_end → /sessions/analyze → LLM 批量分析
  */
 
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -47,12 +45,11 @@ async function workerPost(host, port, path, body, logger, timeoutMs = 10000) {
 }
 
 function workerPostBg(host, port, path, body, logger) {
-  // 修复: 增至 30 秒，支持 LLM 重试（2s + 4s + 8s + 缓冲）
   fetch(workerUrl(host, port, path), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(30000),
+    signal: AbortSignal.timeout(60000),  // 60s: 离线分析可能较慢
   }).catch((err) => {
     logger.warn(`[watchdog-lite] bg POST ${path} failed: ${err.message}`);
   });
@@ -72,6 +69,10 @@ function extractToolOutput(message) {
     : text;
 }
 
+function simpleHash(text) {
+  return createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
 // ── Worker lifecycle ──────────────────────────────────
 
 function startWorker(host, port, logger) {
@@ -82,7 +83,6 @@ function startWorker(host, port, logger) {
   });
   proc.stdout.on("data", (d) => logger.info(`[watchdog-lite] [worker] ${d.toString().trim()}`));
   proc.stderr.on("data", (d) => logger.warn(`[watchdog-lite] [worker] ${d.toString().trim()}`));
-  proc.on("exit", (code) => logger.info(`[watchdog-lite] Worker exited (code=${code})`));
   return proc;
 }
 
@@ -91,9 +91,7 @@ async function checkWorkerHealth(host, port) {
     const resp = await fetch(workerUrl(host, port, "/health"), {
       signal: AbortSignal.timeout(2000),
     });
-    if (resp.ok) {
-      return await resp.json();
-    }
+    if (resp.ok) return await resp.json();
   } catch { /* not ready */ }
   return null;
 }
@@ -111,13 +109,36 @@ export default function watchdogLitePlugin(api) {
   let workerStarting = false;
   let gatewayStarted = false;
 
-  // ── Worker 启动函数（带锁，防止并发启动）────────────
+  // ── 去重缓存: sessionId:contentHash → true ──────────
+  /** @type {Map<string, Set<string>>} */
+  const seenHashes = new Map();
+
+  function isDuplicate(sessionId, hash) {
+    if (!sessionId || !hash) return false;
+    let set = seenHashes.get(sessionId);
+    if (!set) {
+      set = new Set();
+      seenHashes.set(sessionId, set);
+      // 限制缓存大小
+      if (seenHashes.size > 50) {
+        const firstKey = seenHashes.keys().next().value;
+        seenHashes.delete(firstKey);
+      }
+    }
+    if (set.has(hash)) return true;
+    set.add(hash);
+    return false;
+  }
+
+  function clearSessionHashes(sessionId) {
+    seenHashes.delete(sessionId);
+  }
+
+  // ── Worker 启动 ────────────────────────────────────
 
   async function ensureWorkerRunning(timeoutMs = WORKER_START_TIMEOUT) {
-    // 已经就绪
     if (workerReady) return true;
-    
-    // 正在启动中，等待完成
+
     if (workerStarting) {
       logger.info("[watchdog-lite] Worker already starting, waiting...");
       const start = Date.now();
@@ -130,38 +151,44 @@ export default function watchdogLitePlugin(api) {
 
     workerStarting = true;
     logger.info(`[watchdog-lite] Starting Worker (timeout: ${timeoutMs}ms)...`);
-    
+
     try {
       workerProc = startWorker(host, port, logger);
-      
-      // 修复: 添加异常退出处理（避免孤儿进程）
+
       workerProc.on("exit", (code) => {
-        if (code !== 0 && code !== null) {
-          logger.warn(`[watchdog-lite] Worker exited unexpectedly (code=${code})`);
+        if (code !== 0 && code !== null && gatewayStarted) {
+          logger.warn(`[watchdog-lite] Worker crashed (code=${code}), restarting in 5s...`);
+          workerReady = false;
+          workerProc = null;
+          setTimeout(() => {
+            ensureWorkerRunning().catch(err => {
+              logger.warn(`[watchdog-lite] Worker restart failed: ${err.message}`);
+            });
+          }, 5000);
+        } else {
+          logger.info(`[watchdog-lite] Worker exited (code=${code})`);
+          workerReady = false;
+          workerProc = null;
         }
-        workerReady = false;
-        workerProc = null;
       });
-      
-      // 等待 Worker 就绪
+
       const start = Date.now();
       while (Date.now() - start < timeoutMs) {
         const health = await checkWorkerHealth(host, port);
         if (health) {
           workerReady = true;
           logger.info(`[watchdog-lite] Worker ready on ${host}:${port} (${health.observations || 0} obs)`);
-          
-          // 首次运行 API Key 检测
+
           const cfg = pluginCfg || {};
           if (!cfg.llmApiKey && !process.env.WATCHDOG_LLM_API_KEY) {
-            logger.warn("[watchdog-lite] ⚠️  LLM API Key 未配置，将使用截断压缩。" +
+            logger.warn("[watchdog-lite] ⚠️  LLM API Key 未配置，离线分析不可用 (实时捕获正常)。" +
               "请在 OpenClaw 设置 → watchdog-lite → llmApiKey 中配置。");
           }
           return true;
         }
         await new Promise((r) => setTimeout(r, WORKER_RETRY_INTERVAL));
       }
-      
+
       logger.warn(`[watchdog-lite] Worker failed to start within ${timeoutMs / 1000}s`);
       return false;
     } finally {
@@ -185,9 +212,7 @@ export default function watchdogLitePlugin(api) {
       workerProc.kill("SIGTERM");
       await new Promise((resolve) => {
         const t = setTimeout(() => {
-          if (workerProc && !workerProc.killed) {
-            workerProc.kill("SIGKILL");
-          }
+          if (workerProc && !workerProc.killed) workerProc.kill("SIGKILL");
           resolve(true);
         }, 5000);
         workerProc.on("exit", () => { clearTimeout(t); resolve(true); });
@@ -197,7 +222,7 @@ export default function watchdogLitePlugin(api) {
     }
   });
 
-  // ── 热加载支持：延迟检测 gateway_start 是否触发 ──
+  // ── 热加载 ──────────────────────────────────────────
 
   setTimeout(() => {
     if (!gatewayStarted && !workerReady && !workerStarting) {
@@ -208,7 +233,7 @@ export default function watchdogLitePlugin(api) {
     }
   }, 2000);
 
-  // ── 辅助：合并 pluginConfig 到请求 body ────────────
+  // ── 辅助 ────────────────────────────────────────────
 
   function pluginConfigSnapshot() {
     const cfg = {};
@@ -218,10 +243,143 @@ export default function watchdogLitePlugin(api) {
     return cfg;
   }
 
-  // ── before_prompt_build: 确保 Worker 就绪后再注入 ─────
+  // ──────────────────────────────────────────────────────
+  //  Phase 1: 实时捕获 (无 LLM)
+  // ──────────────────────────────────────────────────────
+
+  // ── llm_input: 捕获用户输入原文 ─────────────────────
+
+  api.on("llm_input", (_event, ctx) => {
+    if (!workerReady) return;
+
+    const prompt = _event.prompt;
+    if (!prompt || typeof prompt !== "string" || prompt.length < 10) return;
+
+    const sessionId = ctx.sessionKey || "";
+    const hash = simpleHash(prompt);
+    if (isDuplicate(sessionId, hash)) return;
+
+    workerPostBg(host, port, "/observations/capture", {
+      type: "turn_user",
+      session_id: sessionId,
+      content: prompt,
+      content_hash: hash,
+      metadata: {
+        source: "llm_input",
+        input_length: prompt.length,
+        images_count: _event.imagesCount || 0,
+      },
+    }, logger);
+  });
+
+  // ── llm_output: 捕获助手回复原文 ────────────────────
+
+  api.on("llm_output", (_event, ctx) => {
+    if (!workerReady) return;
+
+    const text = _event.assistantTexts;
+    if (!text || typeof text !== "string" || text.length < 20) return;
+
+    const sessionId = _event.sessionId || ctx.sessionKey || "";
+    const hash = simpleHash(text);
+    if (isDuplicate(sessionId, hash)) return;
+
+    workerPostBg(host, port, "/observations/capture", {
+      type: "turn_assistant",
+      session_id: sessionId,
+      content: text,
+      content_hash: hash,
+      metadata: {
+        source: "llm_output",
+        provider: _event.provider,
+        model: _event.model,
+        usage: _event.usage || {},
+        response_length: text.length,
+      },
+    }, logger);
+  });
+
+  // ── tool_result_persist: 规则引擎捕获工具输出 ───────
+
+  api.on("tool_result_persist", (event, ctx) => {
+    if (!workerReady) return;
+    const toolName = event.toolName;
+    if (!toolName) return;
+
+    // 黑名单
+    if (toolName.startsWith("memory_") || toolName.startsWith("watchdog")) return;
+
+    const toolOutput = extractToolOutput(event.message);
+    if (!toolOutput) return;
+
+    workerPostBg(host, port, "/observations/capture", {
+      tool_name: toolName,
+      tool_input: event.params || {},
+      tool_output: toolOutput,
+      session_id: ctx.sessionKey || "",
+      project: ctx.agentId ? `openclaw-${ctx.agentId}` : null,
+      plugin_config: pluginConfigSnapshot(),
+    }, logger);
+  });
+
+  // ──────────────────────────────────────────────────────
+  //  agent_end: 汇总 + 触发 Phase 2 LLM 分析
+  // ──────────────────────────────────────────────────────
+
+  api.on("agent_end", async (event, ctx) => {
+    if (!workerReady) return;
+
+    const sessionId = ctx.sessionKey || "";
+    const finalMessages = event.messages || [];
+    const successState = event.successState || "unknown";
+
+    // 统计
+    let userCount = 0, assistantCount = 0, toolCount = 0;
+    for (const msg of finalMessages) {
+      if (msg.role === "user") userCount++;
+      else if (msg.role === "assistant") assistantCount++;
+      else if (msg.role === "tool" || msg.type === "tool_result") toolCount++;
+    }
+
+    logger.info(`[watchdog-lite] agent_end: session summary (${finalMessages.length} msgs, ${successState})`);
+
+    // 1. 存 session_summary
+    workerPostBg(host, port, "/observations/capture", {
+      type: "session_summary",
+      session_id: sessionId,
+      content: JSON.stringify({
+        message_count: finalMessages.length,
+        user_msg_count: userCount,
+        assistant_msg_count: assistantCount,
+        tool_call_count: toolCount,
+        success_state: successState,
+        duration_ms: event.durationMs || 0,
+      }),
+      metadata: {
+        session_end: true,
+        success_state: successState,
+        run_id: event.runId || "",
+      },
+    }, logger);
+
+    // 2. 触发 dedup
+    workerPostBg(host, port, "/observations/dedup", {
+      session_id: sessionId,
+    }, logger);
+
+    // 3. 触发 Phase 2: LLM 离线分析 (fire & forget)
+    workerPostBg(host, port, "/sessions/analyze", {
+      session_id: sessionId,
+      plugin_config: pluginConfigSnapshot(),
+    }, logger);
+
+    // 4. 清理内存去重缓存
+    clearSessionHashes(sessionId);
+  });
+
+  // ── before_prompt_build ─────────────────────────────
 
   api.on("before_prompt_build", async (_event, ctx) => {
-    // 如果 Worker 未就绪，尝试启动（最多等待 15 秒）
     if (!workerReady) {
       logger.info("[watchdog-lite] before_prompt_build: Worker not ready, starting...");
       const started = await ensureWorkerRunning(15000);
@@ -244,27 +402,6 @@ export default function watchdogLitePlugin(api) {
     }
   });
 
-  // ── tool_result_persist ─────────────────────────────
-
-  api.on("tool_result_persist", (event, ctx) => {
-    if (!workerReady) return;
-    const toolName = event.toolName;
-    if (!toolName) return;
-    if (toolName.startsWith("memory_") || toolName.startsWith("watchdog")) return;
-
-    const toolOutput = extractToolOutput(event.message);
-    if (!toolOutput) return;
-
-    workerPostBg(host, port, "/observations/capture", {
-      tool_name: toolName,
-      tool_input: event.params || {},
-      tool_output: toolOutput,
-      session_id: ctx.sessionKey || "",
-      project: ctx.agentId ? `openclaw-${ctx.agentId}` : null,
-      plugin_config: pluginConfigSnapshot(),
-    }, logger);
-  });
-
   // ── /watchdog 命令 ──────────────────────────────────
 
   api.registerCommand({
@@ -272,14 +409,13 @@ export default function watchdogLitePlugin(api) {
     description: "Watchdog-Lite: search|recent|stats|clear|config",
     acceptsArgs: true,
     handler: async (ctx) => {
-      // 命令也等待 Worker 就绪
       if (!workerReady) {
         const started = await ensureWorkerRunning(10000);
         if (!started) {
           return { text: "⚠️ Watchdog-Lite Worker 启动失败，请检查日志。" };
         }
       }
-      
+
       const raw = (ctx.args || "").trim();
       const parts = raw ? raw.split(/\s+/) : [];
       const cmd = parts[0] || "recent";
@@ -296,13 +432,19 @@ export default function watchdogLitePlugin(api) {
             if (!resp) return { text: "Worker unavailable." };
             const results = resp.results || [];
             if (!results.length) return { text: `未找到 "${query}" 的匹配结果。` };
-            const icons = { discovery: "🔵", insight: "💡", bugfix: "🐛",
-              feature: "✨", change: "🔧", decision: "🎯", correction: "⚠️" };
+            const icons = {
+              discovery: "🔵", insight: "💡", bugfix: "🐛",
+              feature: "✨", change: "🔧", decision: "🎯", correction: "⚠️",
+              session_summary: "📝", turn_user: "💬", turn_assistant: "🤖",
+              tool_exec: "🔧",
+            };
             const lines = [`## 搜索: "${query}" (${results.length} 条)\n`];
             for (const r of results) {
-              lines.push(`- ${icons[r.type] || "📌"} **${r.title}**`);
+              const title = r.title || (r.content || "").slice(0, 80);
+              lines.push(`- ${icons[r.type] || "📌"} **${title}**`);
               lines.push(`  \`${(r.created_at || "").slice(0, 16)}\` | ${r.type} | ${r.tool_name || ""}`);
-              if (r.summary) lines.push(`  ${r.summary.slice(0, 150)}`);
+              const summary = r.summary || "";
+              if (summary) lines.push(`  ${summary.slice(0, 150)}`);
               lines.push("");
             }
             return { text: lines.join("\n") };
@@ -314,13 +456,19 @@ export default function watchdogLitePlugin(api) {
             if (!resp) return { text: "Worker unavailable." };
             const results = resp.results || [];
             if (!results.length) return { text: "暂无观察记录。" };
-            const icons = { discovery: "🔵", insight: "💡", bugfix: "🐛",
-              feature: "✨", change: "🔧", decision: "🎯", correction: "⚠️" };
+            const icons = {
+              discovery: "🔵", insight: "💡", bugfix: "🐛",
+              feature: "✨", change: "🔧", decision: "🎯", correction: "⚠️",
+              session_summary: "📝", turn_user: "💬", turn_assistant: "🤖",
+              tool_exec: "🔧",
+            };
             const lines = [`## 最近 ${results.length} 条观察\n`];
             for (const r of results) {
-              lines.push(`- ${icons[r.type] || "📌"} **${r.title}**`);
+              const title = r.title || (r.content || "").slice(0, 80);
+              lines.push(`- ${icons[r.type] || "📌"} **${title}**`);
               lines.push(`  \`${(r.created_at || "").slice(0, 16)}\` | ${r.type} | ${r.tool_name || ""}`);
-              if (r.summary) lines.push(`  ${r.summary.slice(0, 200)}`);
+              const summary = r.summary || (r.content || "").slice(0, 200);
+              if (summary && summary !== title) lines.push(`  ${summary.slice(0, 200)}`);
               lines.push("");
             }
             return { text: lines.join("\n") };
@@ -370,5 +518,5 @@ export default function watchdogLitePlugin(api) {
     },
   });
 
-  logger.info(`[watchdog-lite] Plugin loaded (v3.3) — waiting for gateway_start or hot-load timeout`);
+  logger.info("[watchdog-lite] Plugin loaded (v4.0) — Phase 1 (capture) + Phase 2 (LLM analysis)");
 }

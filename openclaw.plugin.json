@@ -1,23 +1,25 @@
 {
   "id": "watchdog-lite",
   "name": "Watchdog-Lite",
-  "description": "轻量级跨会话记忆：自动捕获 → LLM 压缩 → SQLite → 智能注入。设 API Key 即用。",
+  "description": "轻量级跨会话记忆 v4：实时捕获原文 + Session 结束后 LLM 离线分析。设 API Key 即用。",
   "version": "1.0.0",
   "license": "MIT",
   "author": "watchdog-lite",
-  "skills": ["plugin/skills/watchdog"],
+  "skills": [
+    "plugin/skills/watchdog"
+  ],
   "configSchema": {
     "type": "object",
-    "additionalProperties": false,
+    "additionalProperties": true,
     "properties": {
       "llmApiUrl": {
         "type": "string",
         "default": "https://api.openai.com/v1/chat/completions",
-        "description": "LLM API 地址 (OpenAI 兼容)"
+        "description": "LLM API 地址 (阶段 2 离线分析使用)"
       },
       "llmApiKey": {
         "type": "string",
-        "description": "LLM API Key (必填，否则降级为截断压缩)"
+        "description": "LLM API Key (可选: 不配则跳过离线分析，实时捕获正常)"
       },
       "llmModel": {
         "type": "string",
@@ -27,7 +29,7 @@
       "workerPort": {
         "type": "number",
         "default": 37779,
-        "description": "Worker 监听端口 (37779，避免与 claude-mem 37777 冲突)"
+        "description": "Worker 监听端口"
       },
       "maxObservations": {
         "type": "number",
@@ -40,5 +42,6 @@
         "description": "全局开关"
       }
     }
-  }
+  },
+  "kind": "tool"
 }

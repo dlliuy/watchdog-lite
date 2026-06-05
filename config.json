@@ -1,63 +1,47 @@
 {
-  "version": "1.0.0",
+  "version": "2.0.0",
   "data_dir": "~/.watchdog-lite",
   "db_path": "~/.watchdog-lite/memory.db",
   "llm": {
     "provider": "openai_compatible",
-    "api_url": "${WATCHDOG_LLM_API_URL:https://api.openai.com/v1/chat/completions}",
+    "api_url": "${WATCHDOG_LLM_API_URL:https://maas-coding-api.cn-huabei-1.xf-yun.com/v2/chat/completions}",
     "api_key": "${WATCHDOG_LLM_API_KEY}",
-    "model": "gpt-4o-mini",
+    "model": "astron-code-latest",
     "temperature": 0.3,
-    "max_tokens": 300,
-    "timeout": 10,
-    "retry": 3,
-    "retry_delay": 2
+    "max_tokens": 1000,
+    "timeout": 30
+  },
+  "analysis": {
+    "enabled": true,
+    "max_context_chars": 12000,
+    "retry_attempts": 2
   },
   "hooks": {
     "before_prompt_build": {
       "enabled": true,
       "max_observations": 20,
       "max_tokens": 2000,
-      "days_lookback": 7,
-      "types_include": [
-        "bugfix",
-        "insight",
-        "decision",
-        "discovery"
-      ],
-      "types_exclude": [],
-      "project_filter": null,
-      "format": "markdown_grouped"
+      "days_lookback": 7
     },
     "tool_result_persist": {
       "enabled": true,
-      "tools_include": [
-        "read",
-        "write",
-        "edit",
-        "exec"
-      ],
-      "tools_exclude": [
-        "ListFiles",
-        "Glob"
-      ],
       "min_output_length": 100,
-      "max_output_length": 10000,
-      "skip_patterns": [
-        "ENOENT",
-        "permission denied",
-        "no such file",
-        "command not found"
+      "always_include": [
+        "write", "edit",
+        "bash:git?commit*", "bash:git?push*",
+        "bash:npm?install*", "bash:pip?install*"
       ],
-      "debounce_seconds": 2
+      "always_exclude": [
+        "bash:ls", "bash:cat", "bash:echo", "bash:pwd",
+        "bash:cd", "bash:date", "bash:which", "bash:whoami"
+      ],
+      "keyword_patterns": "error|exception|fail|traceback|panic|denied|permission denied",
+      "max_output_snapshot": 10000,
+      "max_input_snapshot": 500
     }
   },
-  "compression": {
-    "prompt_template": "compress_default",
-    "custom_prompts": {}
-  },
   "retention": {
-    "max_observations": 10000,
+    "max_observations": 50000,
     "days_retention": 90,
     "auto_cleanup": true
   }

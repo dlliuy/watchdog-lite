@@ -1,34 +1,83 @@
 #!/usr/bin/env python3
-"""Watchdog-Lite Worker — 常驻 HTTP 服务（Flask），供 OpenClaw Plugin 调用."""
+"""Watchdog-Lite Worker v4.0 — 两阶段架构: 实时捕获(无LLM) + 离线分析(LLM).
+
+Phase 1 (实时): llm_input/llm_output/tool_result_persist → 原文直存 SQLite
+Phase 2 (离线): agent_end → POST /sessions/analyze → LLM 批量分析 → 结构化洞察
+"""
 
 import json
 import logging
 import os
+import re
 import sys
 import time
 from datetime import datetime
+from fnmatch import fnmatch
 
 from flask import Flask, jsonify, request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from db import MemoryDB, load_config
-from compressor import compress, extract_files, count_tokens
+from compressor import (
+    count_tokens as _count_tokens,
+    extract_files,
+    _parse_json_response,
+)
 
 app = Flask(__name__)
 app.logger.setLevel(logging.INFO)
 
-# ── 初始化 ──────────────────────────────────────────────
-
-_config = None
 _db = None
 _start_time = time.time()
 
+# ── 规则引擎 ────────────────────────────────────────────
+
+def should_capture(tool_name, output_str, config):
+    """规则引擎: 决定是否捕获工具输出 (纯本地，无 LLM).
+
+    只做"存/不存"二元判断，不做分类/摘要/语义分析。
+    """
+    hook_cfg = config.get("hooks", {}).get("tool_result_persist", {})
+
+    # 1. always_exclude 优先
+    for pattern in hook_cfg.get("always_exclude", [
+        "bash:ls", "bash:cat", "bash:echo", "bash:pwd",
+        "bash:cd", "bash:date", "bash:which", "bash:whoami",
+    ]):
+        if fnmatch(tool_name, pattern):
+            return False
+
+    # 2. always_include
+    for pattern in hook_cfg.get("always_include", [
+        "write", "edit", "bash:git?commit*", "bash:git?push*",
+        "bash:npm?install*", "bash:pip?install*",
+    ]):
+        if fnmatch(tool_name, pattern):
+            return True
+
+    # 3. 长度阈值
+    min_len = hook_cfg.get("min_output_length", 100)
+    if len(output_str) >= min_len:
+        return True
+
+    # 4. 关键词匹配
+    keyword_pattern = hook_cfg.get("keyword_patterns",
+        r"error|exception|fail|traceback|panic|denied|permission denied")
+    if keyword_pattern and re.search(keyword_pattern, output_str, re.IGNORECASE):
+        return True
+
+    # 5. 包含代码块
+    if "```" in output_str:
+        return True
+
+    return False
+
+
+# ── 初始化 ──────────────────────────────────────────────
 
 def build_config(plugin_config=None):
-    """合并插件配置(configSchema) + config.json + 环境变量."""
-    cfg = load_config(plugin_config)
-    return cfg
+    return load_config(plugin_config)
 
 
 def get_db():
@@ -67,153 +116,428 @@ def context_inject():
     max_obs = hook_cfg.get("max_observations", 20)
     max_tokens = hook_cfg.get("max_tokens", 2000)
     days_lookback = hook_cfg.get("days_lookback", 7)
-    types_include = hook_cfg.get("types_include") or None
-    project = hook_cfg.get("project_filter") or None
 
     db = get_db()
-    observations = db.get_recent(
-        limit=max_obs, types=types_include,
-        project=project, days_lookback=days_lookback,
-    )
 
-    if not observations:
+    # LLM 分析结果优先
+    analysis_types = ["insight", "decision", "discovery", "bugfix",
+                      "feature", "change", "correction"]
+    analyzed = db.get_recent(limit=max_obs, types=analysis_types,
+                             days_lookback=days_lookback)
+
+    # Session 摘要次之
+    summaries = db.get_recent(limit=3, types=["session_summary"],
+                              days_lookback=days_lookback)
+
+    if not analyzed and not summaries:
         return jsonify({"context": ""})
 
-    context = _format_observations(observations, max_tokens)
-    app.logger.info("Injecting %d observations (%d chars)",
-                    len(observations), len(context))
+    context = _format_observations(analyzed, summaries, max_tokens)
+    app.logger.info("Injecting %d analyzed + %d summaries (%d chars)",
+                    len(analyzed), len(summaries), len(context))
     return jsonify({"context": context})
 
 
-def _format_observations(observations, max_tokens=2000):
-    grouped = {}
+def _format_observations(analyzed, summaries, max_tokens=2000):
     type_icons = {
         "discovery": "🔵", "insight": "💡", "bugfix": "🐛",
-        "feature": "✨", "change": "🔧", "decision": "🎯", "correction": "⚠️",
+        "feature": "✨", "change": "🔧", "decision": "🎯",
+        "correction": "⚠️", "session_summary": "📝",
+        "turn_user": "💬", "turn_assistant": "🤖", "tool_exec": "🔧",
     }
-    type_names = {
-        "discovery": "Discovery", "insight": "Insight", "bugfix": "Bugfix",
-        "feature": "Feature", "change": "Change", "decision": "Decision",
-        "correction": "Correction",
-    }
-    for obs in observations:
-        t = obs.get("type", "discovery")
-        grouped.setdefault(t, []).append(obs)
 
-    lines = ["## 📚 Recent Context (Last 7 days)", ""]
-    total_tokens = 0
-    total_count = 0
+    lines = []
+    char_budget = max_tokens * 4
 
-    for t in ["bugfix", "insight", "decision", "discovery", "feature", "change", "correction"]:
-        if t not in grouped:
-            continue
-        items = grouped[t]
-        icon = type_icons.get(t, "📌")
-        name = type_names.get(t, t)
-        lines.append(f"### {icon} {name} ({len(items)})")
-        for obs in items:
-            created = obs.get("created_at", "")[:16]
-            lines.append(f"- [{created}] {obs.get('title', '(untitled)')}")
-            total_tokens += 30
-            total_count += 1
-            if total_tokens >= max_tokens:
-                break
+    # Session 摘要
+    if summaries:
+        lines.append("### 📝 近期 Session 摘要")
+        for s in summaries:
+            t = s.get("created_at", "")[:16]
+            summary_text = s.get("summary", "") or s.get("content", "")[:200]
+            lines.append(f"- [{t}] {summary_text}")
         lines.append("")
-        if total_tokens >= max_tokens:
-            break
 
-    tokens_orig = sum(obs.get("tokens_original", 0) for obs in observations[:total_count])
-    lines.append("---")
-    lines.append(f"📊 Stats: {total_count} observations | "
-                 f"{tokens_orig} tokens original → {total_tokens} tokens injected")
-    saved = tokens_orig - total_count * 50
-    if saved > 0:
-        lines[-1] += f" | ~{saved} tokens saved ({int(saved / max(1, tokens_orig) * 100)}%)"
-    return "\n".join(lines)
+    # LLM 分析结果
+    if analyzed:
+        grouped = {}
+        for o in analyzed:
+            tp = o.get("type", "discovery")
+            grouped.setdefault(tp, []).append(o)
+
+        priority = ["bugfix", "insight", "decision", "discovery",
+                    "feature", "change", "correction"]
+        for tp in priority:
+            if tp not in grouped:
+                continue
+            items = grouped[tp]
+            icon = type_icons.get(tp, "📌")
+            lines.append(f"### {icon} {tp.title()} ({len(items)})")
+            for o in items:
+                t = o.get("created_at", "")[:16]
+                title = o.get("title", "") or o.get("content", "")[:80]
+                lines.append(f"- [{t}] {title}")
+            lines.append("")
+
+    text = "\n".join(lines)
+    if len(text) > char_budget:
+        text = text[:char_budget]
+    return text
 
 
-# ── tool_result_persist ──────────────────────────────────
+# ── observations/capture: 统一捕获入口 ──────────────────
+
+SKIP_TOOLS = {"memory_search", "memory_get", "memory_set", "memory_delete",
+              "watchdog", "ListFiles", "Glob", "TodoRead", "TodoWrite"}
+
 
 @app.route("/observations/capture", methods=["POST"])
 def observations_capture():
+    """统一捕获入口。
+
+    支持新格式: { type, session_id, content, metadata }
+    兼容旧格式: { tool_name, tool_input, tool_output, session_id, ... }
+    """
     data = request.get_json(silent=True) or {}
     cfg = build_config(data.get("plugin_config"))
-
     hook_cfg = cfg.get("hooks", {}).get("tool_result_persist", {})
-    if not hook_cfg.get("enabled", True):
-        return jsonify({"captured": False, "reason": "disabled"})
 
+    obs_type = data.get("type", "")
+    session_id = data.get("session_id", "")
+    content = data.get("content", "")
+    metadata = data.get("metadata", {})
+
+    # ── 新格式: type + content (llm_input/llm_output/agent_end) ──
+    if obs_type in ("turn_user", "turn_assistant", "tool_exec", "session_summary"):
+        if not content or (isinstance(content, str) and len(content.strip()) < 5):
+            return jsonify({"captured": False, "reason": "content too short"})
+
+        # content_hash 用于去重
+        content_hash = data.get("content_hash") or ""
+        if not content_hash and isinstance(content, str):
+            import hashlib
+            content_hash = hashlib.sha256(content.encode()).hexdigest()[:16]
+
+        metadata_str = metadata if isinstance(metadata, str) else json.dumps(
+            metadata, ensure_ascii=False)
+
+        db = get_db()
+        obs_id = db.add_observation(
+            session_id=session_id,
+            type_=obs_type,
+            content=content,
+            metadata_json=metadata_str,
+            content_hash=content_hash,
+        )
+
+        if obs_type == "session_summary":
+            db.dedup_session(session_id)
+
+        app.logger.info("Observation #%d: type=%s session=%s len=%d",
+                        obs_id, obs_type,
+                        session_id[-8:] if session_id else "?",
+                        len(content) if isinstance(content, str) else 0)
+        return jsonify({"captured": True, "id": obs_id, "type": obs_type})
+
+    # ── 旧格式: tool_name + tool_output (tool_result_persist) ──
     tool_name = data.get("tool_name", "")
     tool_input = data.get("tool_input", {})
     tool_output = data.get("tool_output", "")
-    session_id = data.get("session_id", "")
     project = data.get("project", "")
 
     if not tool_name:
         return jsonify({"captured": False, "reason": "no tool_name"})
 
-    tools_include = hook_cfg.get("tools_include", ["read", "write", "edit", "exec"])
-    if tool_name not in tools_include:
-        return jsonify({"captured": False, "reason": "tool not in include list"})
+    # 黑名单过滤
+    if tool_name in SKIP_TOOLS or tool_name.startswith("memory_"):
+        return jsonify({"captured": False, "reason": "tool in skip list"})
 
     output_str = str(tool_output) if tool_output else ""
-    min_len = hook_cfg.get("min_output_length", 100)
-    if len(output_str) < min_len:
-        return jsonify({"captured": False, "reason": "output too short"})
 
-    skip_patterns = hook_cfg.get("skip_patterns", [])
-    for pattern in skip_patterns:
-        if pattern.lower() in output_str.lower():
-            return jsonify({"captured": False, "reason": f"matched skip: {pattern}"})
+    # 规则引擎判断
+    if not should_capture(tool_name, output_str, cfg):
+        return jsonify({"captured": False, "reason": "rule engine skip"})
 
-    # 修复: 添加 try-catch 处理 LLM 调用异常
-    try:
-        compressed = compress(tool_name, tool_input, output_str,
-                              context={"session_id": session_id}, config=cfg)
-    except Exception as e:
-        app.logger.error("Compression failed: %s", e)
-        # 降级到简单截断压缩
-        compressed = _fallback_compress(tool_name, tool_output, output_str)
-    
-    if compressed is None:
-        return jsonify({"captured": False, "reason": "compression returned None"})
+    # 截断保护
+    max_out = hook_cfg.get("max_output_snapshot", 10000)
+    output_snapshot = output_str[:max_out]
 
-    files_read = compressed.get("files_read") or extract_files(
-        tool_input, output_str, tool_name)
+    # 组装 metadata
+    meta = {
+        "tool_name": tool_name,
+        "tool_input_snapshot": str(tool_input)[:500] if tool_input else "",
+        "output_length": len(output_str),
+    }
+
+    # 提取文件列表
+    files_read = extract_files(tool_input, output_str, tool_name)
 
     db = get_db()
     obs_id = db.add_observation(
         session_id=session_id,
         project=project or None,
-        type_=compressed.get("type", "discovery"),
-        title=compressed.get("title", f"{tool_name}: {output_str[:50]}"),
-        summary=compressed.get("summary", output_str[:200]),
-        details=output_str[:5000] if len(output_str) > 200 else None,
+        type_="tool_exec",
+        title=f"{tool_name}: {output_str[:50].strip()}",
+        content=output_snapshot,
+        metadata_json=json.dumps(meta, ensure_ascii=False),
         tool_name=tool_name,
         files_read=files_read,
-        files_modified=compressed.get("files_modified", []),
-        tokens_original=count_tokens(output_str),
-        tokens_compressed=count_tokens(compressed.get("summary", "")),
+        tokens_original=_count_tokens(output_str),
+        tokens_compressed=_count_tokens(output_snapshot),
     )
 
     retention = cfg.get("retention", {})
     if retention.get("auto_cleanup"):
         db.cleanup_old(retention.get("days_retention", 90))
 
-    app.logger.info("Observation #%d captured: tool=%s type=%s",
-                    obs_id, tool_name, compressed.get("type"))
-    return jsonify({"captured": True, "id": obs_id, "type": compressed.get("type")})
+    app.logger.info("Observation #%d: tool=%s len=%d",
+                    obs_id, tool_name, len(output_str))
+    return jsonify({"captured": True, "id": obs_id, "type": "tool_exec"})
 
 
-def _fallback_compress(tool_name, tool_output, output_str):
-    """降级压缩: 当 LLM 不可用时使用简单截断."""
-    return {
-        "type": "discovery",
-        "title": f"{tool_name}: {output_str[:50]}",
-        "summary": output_str[:200],
-        "files_read": [],
-        "files_modified": [],
+# ── /observations/summarize: 保留兼容 ───────────────────
+
+@app.route("/observations/summarize", methods=["POST"])
+def observations_summarize():
+    """agent_end 触发: 记录助手最终回复 (兼容接口，实际推荐直接用 /capture)."""
+    data = request.get_json(silent=True) or {}
+    session_id = data.get("session_id", "")
+    project = data.get("project", "")
+    last_msg = data.get("last_assistant_message", "")
+
+    if not last_msg or len(last_msg.strip()) < 50:
+        return jsonify({"summarized": False, "reason": "too short"})
+
+    summary = last_msg.strip()[:500]
+    first_line = ""
+    for line in last_msg.strip().split("\n"):
+        line = line.strip().lstrip("#*-•> ")
+        if line:
+            first_line = line[:80]
+            break
+    title = first_line or f"Session {session_id[-8:] if session_id else 'unknown'} 结束"
+
+    db = get_db()
+    obs_id = db.add_observation(
+        session_id=session_id,
+        project=project or None,
+        type_="session_summary",
+        title=title,
+        summary=summary,
+        content=last_msg.strip()[:4000],
+        tool_name="agent_end",
+        tokens_original=_count_tokens(last_msg),
+        tokens_compressed=_count_tokens(summary),
+    )
+
+    app.logger.info("Session summary #%d: session=%s", obs_id,
+                    session_id[-8:] if session_id else "?")
+    return jsonify({"summarized": True, "id": obs_id})
+
+
+# ── /observations/dedup: Session 级去重 ─────────────────
+
+@app.route("/observations/dedup", methods=["POST"])
+def observations_dedup():
+    data = request.get_json(silent=True) or {}
+    session_id = data.get("session_id", "")
+    if not session_id:
+        return jsonify({"ok": False, "reason": "no session_id"})
+    db = get_db()
+    removed = db.dedup_session(session_id)
+    return jsonify({"ok": True, "removed": removed})
+
+
+# ── /sessions/analyze: Phase 2 LLM 离线分析 ────────────
+
+# 分析类型集合
+ANALYSIS_TYPES = {"discovery", "insight", "bugfix", "feature",
+                  "change", "decision", "correction"}
+
+ANALYSIS_SYSTEM_PROMPT = """你是一个会话分析助手。你会收到一个完整的 AI 编程会话记录，包括用户输入、助手回复和工具调用。
+
+请分析这个会话，提取有价值的观察。每条观察应包含：
+
+## 输出格式 (JSON ONLY)
+{
+  "observations": [
+    {
+      "type": "discovery|insight|bugfix|feature|change|decision|correction",
+      "title": "一句话标题 (<60字)",
+      "summary": "关键摘要 (<200字)，说清楚前因后果",
+      "importance": "high|medium|low"
     }
+  ]
+}
+
+## 类型说明
+- discovery: 发现了什么 (文件结构、bug 位置、代码逻辑)
+- insight: 有价值的洞见 (设计决策、技术权衡)
+- bugfix: 修复了什么 bug (修改了哪里、为什么)
+- feature: 新增了什么功能
+- change: 做了什么变更
+- decision: 做了什么决策
+- correction: 纠正了什么错误
+
+## 重要
+- 每条 title + summary 要能独立理解 (未来搜索时只能看单条)
+- 不需要对每条工具调用都生成观察，提取有长期价值的
+- 如果无有价值信息，返回 {"observations": []}
+- 只输出 JSON，不要包含其他文字"""
+
+
+@app.route("/sessions/analyze", methods=["POST"])
+def session_analyze():
+    data = request.get_json(silent=True) or {}
+    session_id = data.get("session_id", "")
+    if not session_id:
+        return jsonify({"analyzed": False, "reason": "no session_id"})
+
+    cfg = build_config(data.get("plugin_config"))
+    analysis_cfg = cfg.get("analysis", {})
+    if not analysis_cfg.get("enabled", True):
+        return jsonify({"analyzed": False, "reason": "analysis disabled"})
+
+    db = get_db()
+
+    # 取该 session 全部 observation
+    raw_obs = db.get_by_session(session_id)
+    if not raw_obs:
+        return jsonify({"analyzed": False, "reason": "no observations"})
+
+    # 检查是否已分析过
+    existing = [o for o in raw_obs if o["type"] in ANALYSIS_TYPES]
+    if existing:
+        return jsonify({"analyzed": False, "reason": "already analyzed",
+                        "existing_insights": len(existing)})
+
+    # 拼分析上下文
+    context_text = _build_analysis_context(raw_obs)
+    if len(context_text) < 50:
+        return jsonify({"analyzed": False, "reason": "context too short"})
+
+    # 调 LLM
+    try:
+        insights = _analyze_with_llm(context_text, cfg)
+    except Exception as e:
+        app.logger.error("LLM analysis failed: %s", e)
+        return jsonify({"analyzed": False, "reason": str(e)})
+
+    if not insights:
+        return jsonify({"analyzed": False, "reason": "no insights generated"})
+
+    # 写入
+    count = 0
+    for ins in insights:
+        if ins.get("type") == "skip":
+            continue
+        db.add_observation(
+            session_id=session_id,
+            type_=ins.get("type", "discovery"),
+            title=ins.get("title", ""),
+            summary=ins.get("summary", ""),
+            content=json.dumps(ins, ensure_ascii=False),
+            tokens_original=_count_tokens(context_text),
+            tokens_compressed=_count_tokens(ins.get("summary", "")),
+        )
+        count += 1
+
+    app.logger.info("Session %s analyzed: %d insights from %d raw obs",
+                    session_id[-8:] if session_id else "?", count, len(raw_obs))
+    return jsonify({"analyzed": True, "insights_count": count})
+
+
+def _build_analysis_context(raw_obs):
+    """将原始 observation 拼成 LLM 可理解的会话记录."""
+    lines = []
+    for obs in sorted(raw_obs, key=lambda o: o.get("created_at", "") or ""):
+        t = obs["type"]
+        content = obs.get("content", "") or obs.get("details", "") or ""
+        if t == "turn_user":
+            lines.append(f"## 用户输入\n{content}\n")
+        elif t == "turn_assistant":
+            lines.append(f"## 助手回复\n{content[:2000]}\n")
+        elif t == "tool_exec":
+            meta = _safe_parse_json(obs.get("metadata_json", "{}"))
+            tool_name = meta.get("tool_name", "") if isinstance(meta, dict) else ""
+            lines.append(f"## 工具调用: {tool_name}\n{content[:3000]}\n")
+        elif t == "session_summary":
+            lines.append(f"## Session 摘要\n{content}\n")
+        elif t in ("discovery", "insight", "bugfix", "feature",
+                    "change", "decision", "correction"):
+            continue  # 跳过已有分析结果
+        else:
+            title = obs.get("title", "") or obs.get("summary", "")
+            if title:
+                lines.append(f"## {t}: {title}\n{content[:500]}\n")
+    return "\n".join(lines)
+
+
+def _safe_parse_json(s):
+    try:
+        return json.loads(s)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+
+
+def _analyze_with_llm(context_text, config):
+    """调用 LLM 批量分析完整 session."""
+    llm_cfg = config.get("llm", {})
+    api_url = llm_cfg.get("api_url") or os.getenv("WATCHDOG_LLM_API_URL")
+    api_key = llm_cfg.get("api_key") or os.getenv("WATCHDOG_LLM_API_KEY")
+
+    if not api_url or not api_key:
+        app.logger.info("No LLM API configured, skipping analysis")
+        return []
+
+    model = llm_cfg.get("model") or os.getenv("WATCHDOG_LLM_MODEL", "gpt-4o-mini")
+    max_context = config.get("analysis", {}).get("max_context_chars", 12000)
+    max_tokens = llm_cfg.get("max_tokens", 1000)
+    temperature = llm_cfg.get("temperature", 0.3)
+    timeout_val = llm_cfg.get("timeout", 30)
+    retry_attempts = config.get("analysis", {}).get("retry_attempts", 2)
+
+    payload = json.dumps({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": ANALYSIS_SYSTEM_PROMPT},
+            {"role": "user", "content": context_text[:max_context]},
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }).encode("utf-8")
+
+    import urllib.request
+    import urllib.error
+
+    for attempt in range(retry_attempts):
+        try:
+            req = urllib.request.Request(
+                api_url,
+                data=payload,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=timeout_val) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+                content = result["choices"][0]["message"]["content"]
+                parsed = _parse_json_response(content)
+                if parsed and "observations" in parsed:
+                    return parsed["observations"]
+                app.logger.warning("LLM response parse failed: %s", content[:100])
+
+        except Exception as e:
+            if attempt < retry_attempts - 1:
+                wait = 2 ** (attempt + 1)
+                app.logger.warning("Analysis attempt %d failed: %s, retry in %ds",
+                                   attempt + 1, e, wait)
+                time.sleep(wait)
+            else:
+                app.logger.error("LLM analysis all retries failed: %s", e)
+
+    return []
 
 
 # ── /watchdog 命令端点 ──────────────────────────────────
@@ -233,7 +557,6 @@ def search():
 def recent():
     data = request.get_json(silent=True) or {}
     limit = data.get("limit", 10)
-    cfg = build_config(data.get("plugin_config"))
     db = get_db()
     return jsonify({"results": db.get_recent(limit=limit)})
 
@@ -253,7 +576,6 @@ def clear():
 
 @app.route("/config", methods=["POST"])
 def config_view():
-    """返回合并后的完整配置 (api_key 脱敏)."""
     data = request.get_json(silent=True) or {}
     cfg = build_config(data.get("plugin_config"))
     safe = json.loads(json.dumps(cfg))
@@ -274,9 +596,10 @@ def main():
     print(f"[watchdog-lite] Worker starting on {host}:{port}")
     print(f"[watchdog-lite] Config: {config_path}")
     if not api_key:
-        print("[watchdog-lite] ⚠️  LLM API Key 未配置，将使用截断压缩。")
+        print("[watchdog-lite] ⚠️  LLM API Key 未配置，离线分析不可用 (实时捕获正常)。")
     else:
-        print(f"[watchdog-lite] LLM configured: model={os.getenv('WATCHDOG_LLM_MODEL', 'gpt-4o-mini')}")
+        model = os.getenv("WATCHDOG_LLM_MODEL", "gpt-4o-mini")
+        print(f"[watchdog-lite] LLM configured: model={model}")
 
     app.run(host=host, port=port, debug=False)
 
