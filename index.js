@@ -406,7 +406,7 @@ export default function watchdogLitePlugin(api) {
 
   api.registerCommand({
     name: "watchdog",
-    description: "Watchdog-Lite: search|recent|stats|clear|config",
+    description: "Watchdog-Lite: search|recent|stats|analyze|sessions|clear|config",
     acceptsArgs: true,
     handler: async (ctx) => {
       if (!workerReady) {
@@ -473,6 +473,42 @@ export default function watchdogLitePlugin(api) {
             }
             return { text: lines.join("\n") };
           }
+          case "analyze": {
+            // 手动触发 Phase 2 分析: /watchdog analyze [session_id]
+            const sid = rest[0] || (ctx.sessionKey || "");
+            if (!sid) {
+              // 列出可用 session
+              resp = await workerPost(host, port, "/sessions",
+                { limit: 5 }, logger);
+              if (!resp?.sessions?.length) return { text: "暂无可用 session。请指定: /watchdog analyze <session_id>" };
+              const lines = ["## 最近 Session (请选一个分析)\n", "```"];
+              for (const s of resp.sessions) {
+                lines.push(`${s.session_id.slice(-12)}  obs:${s.obs_count}  analyzed:${s.analyzed_count}  last:${(s.last_active || "").slice(0, 16)}`);
+              }
+              lines.push("```\n用法: `/watchdog analyze <session_id>`");
+              return { text: lines.join("\n") };
+            }
+            resp = await workerPost(host, port, "/sessions/analyze",
+              { session_id: sid, plugin_config: pluginConfigSnapshot() }, logger, 60000);
+            if (!resp) return { text: "Worker unavailable." };
+            if (resp.analyzed) {
+              return { text: `✅ Phase 2 分析完成，生成 ${resp.insights_count} 条洞察。` };
+            }
+            return { text: `⚠️ 未执行分析: ${resp.reason || "未知原因"}` };
+          }
+          case "sessions": {
+            const n = parseInt(rest[0]) || 10;
+            resp = await workerPost(host, port, "/sessions",
+              { limit: n }, logger);
+            if (!resp?.sessions?.length) return { text: "暂无 session 记录。" };
+            const lines = ["## 最近 Session\n", "| Session ID | 观测数 | 已分析 | 最后活跃 |", "|-----------|-------|--------|---------|"];
+            for (const s of resp.sessions) {
+              const sid = (s.session_id || "").slice(-16);
+              lines.push(`| \`${sid}\` | ${s.obs_count} | ${s.analyzed_count || 0} | ${(s.last_active || "").slice(0, 16)} |`);
+            }
+            lines.push("\n用法: `/watchdog analyze <session_id>`");
+            return { text: lines.join("\n") };
+          }
           case "stats": {
             resp = await workerPost(host, port, "/stats",
               { plugin_config: pluginConfigSnapshot() }, logger);
@@ -510,7 +546,7 @@ export default function watchdogLitePlugin(api) {
             return { text: "```json\n" + JSON.stringify(resp, null, 2) + "\n```" };
           }
           default:
-            return { text: "用法: /watchdog search|recent|stats|clear|config" };
+            return { text: "用法: /watchdog search|recent|stats|analyze|sessions|clear|config" };
         }
       } catch (err) {
         return { text: `Watchdog-Lite 错误: ${err.message}` };

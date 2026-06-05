@@ -221,10 +221,17 @@ def observations_capture():
         metadata_str = metadata if isinstance(metadata, str) else json.dumps(
             metadata, ensure_ascii=False)
 
+        # 兜底 title/summary: Phase 2 离线分析会覆盖，但未触发时保证可读
+        content_str = content if isinstance(content, str) else str(content)
+        fallback_title = content_str[:80].replace("\n", " ")
+        fallback_summary = content_str[:200].replace("\n", " ")
+
         db = get_db()
         obs_id = db.add_observation(
             session_id=session_id,
             type_=obs_type,
+            title=fallback_title,
+            summary=fallback_summary,
             content=content,
             metadata_json=metadata_str,
             content_hash=content_hash,
@@ -353,6 +360,33 @@ def observations_dedup():
 # 分析类型集合
 ANALYSIS_TYPES = {"discovery", "insight", "bugfix", "feature",
                   "change", "decision", "correction"}
+
+@app.route("/sessions", methods=["POST"])
+def sessions_list():
+    """列出最近有 observation 的 session_id."""
+    data = request.get_json(silent=True) or {}
+    limit = data.get("limit", 20)
+    db = get_db()
+    conn = db._connect()
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute("""
+            SELECT session_id,
+                   COUNT(*) AS obs_count,
+                   MAX(created_at) AS last_active,
+                   MIN(created_at) AS first_active,
+                   SUM(CASE WHEN type IN ('discovery','insight','bugfix','feature','change','decision','correction') THEN 1 ELSE 0 END) AS analyzed_count
+            FROM observations
+            WHERE session_id != ''
+            GROUP BY session_id
+            ORDER BY MAX(created_at_epoch) DESC
+            LIMIT ?
+        """, (limit,)).fetchall()
+        sessions = [dict(r) for r in rows]
+        return jsonify({"sessions": sessions})
+    finally:
+        conn.close()
+
 
 ANALYSIS_SYSTEM_PROMPT = """你是一个会话分析助手。你会收到一个完整的 AI 编程会话记录，包括用户输入、助手回复和工具调用。
 
