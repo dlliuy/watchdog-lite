@@ -272,7 +272,7 @@ export default function watchdogLitePlugin(api) {
 
     const rawPrompt = _event.prompt;
     const prompt = cleanNoisePrefix(rawPrompt);
-    if (prompt.length < 10) return;
+    if (prompt.length < 5) return;  // "查数据"=3字,"帮我查数据"=5字
 
     const sessionId = ctx.sessionKey || "";
     const hash = simpleHash(prompt);
