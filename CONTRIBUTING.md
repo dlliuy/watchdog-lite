@@ -65,12 +65,12 @@
 
 ```
 watchdog-lite/
-├── index.js              # OpenClaw 插件入口
+├── index.js              # OpenClaw 插件入口 (两阶段架构)
 ├── openclaw.plugin.json  # 插件配置
 ├── worker/
-│   ├── server.py         # REST API
-│   ├── db.py             # 数据库操作
-│   └── compressor.py     # LLM 压缩
+│   ├── server.py         # REST API + 规则引擎 + Phase 2 LLM 分析
+│   ├── db.py             # SQLite + FTS5 + 自动迁移
+│   ├── compressor.py     # [废弃] v3.3 LLM 压缩, v4 不再使用
 │   └── requirements.txt
 └── plugin/skills/
     └── watchdog/SKILL.md
